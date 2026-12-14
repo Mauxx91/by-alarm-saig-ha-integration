@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import random
+import re
 import socket
 import ssl
 import string
@@ -157,6 +158,63 @@ class SystemStatus:
     anomalies_idsf: int | None = None
     devices: list = field(default_factory=list)
     lines: list = field(default_factory=list)  # linee di attivazione (By-alarm Plus)
+
+    zone_discovery: list[dict] = field(default_factory=list, repr=False, compare=False)
+
+
+# Temporary discovery comparison. Never retain the original blocks or arbitrary values.
+_CLASS_KEYS = {
+    "type", "subtype", "kind", "category", "class", "icon", "iconid", "symbol",
+    "model", "sensortype", "sensorkind", "sensorclass", "detectortype", "zonetype",
+    "zoneclass", "zonecategory", "zoneicon", "inputtype", "devicetype", "deviceclass",
+    "technology", "functiontype", "sftype", "sfcategory", "contacttype", "pictogram",
+}
+_CLASS_LABELS = {
+    "pir", "infrared", "motion", "movement", "motiondetector", "motionsensor",
+    "contact", "magnetic", "magneticcontact", "door", "window", "opening",
+    "garage", "garagedoor", "perimeter", "volumetric", "dual", "curtain", "generic",
+}
+
+
+def _zone_metadata(block: dict, groups: dict) -> dict:
+    """Compare classification hints within one discovery, including unknown enums."""
+    hints = {}
+    fields = []
+
+    def inspect(key, value):
+        if not isinstance(key, str) or not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]{0,79}", key):
+            return
+        short = re.sub(r"^SFE_(State_|Conf_|Config_)?", "", key).replace("_", "").lower()
+        if short not in _CLASS_KEYS:
+            return
+        if type(value) not in (str, int, bool) or value == "":
+            hints[key] = "unavailable"
+            return
+        label = str(value).lower().replace("_", "").replace("-", "").replace(" ", "")
+        if label in _CLASS_LABELS:
+            hints[key] = label
+        elif re.fullmatch(r"[0-9]{1,3}", str(value)):
+            hints[key] = str(value)
+        else:
+            codes = groups.setdefault(key, {})
+            hints[key] = f"group-{codes.setdefault(value, len(codes) + 1)}"
+
+    block_fields = []
+    for key, value in block.items():
+        if isinstance(key, str) and re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]{0,47}", key):
+            block_fields.append(key)
+        inspect(key, value)
+    for element in block.get("elements", []):
+        if not isinstance(element, dict):
+            continue
+        key = element.get("sfetype")
+        if isinstance(key, str) and re.fullmatch(r"SFE_[A-Za-z0-9_]{1,75}", key):
+            fields.append(key)
+            inspect(key, element.get("value"))
+    return {
+        "sstype": block["sstype"], "block_fields": sorted(block_fields),
+        "fields": sorted(set(fields)), "hints": hints,
+    }
 
 
 def _parse_area_states(raw: str | None) -> list:
@@ -804,6 +862,7 @@ class ByAlarmClient:
             device_tamper_alarm=False, device_tamper_alarm_memory=False,
         )
 
+        groups = {}
         for block in blocks:
             sstype = block.get("sstype")
             elements = block.get("elements", [])
@@ -882,7 +941,15 @@ class ByAlarmClient:
                     area_states=area_states,
                 ))
 
-            elif sstype == "SS_Zone":
+            elif sstype in ("SS_Zone", "SS_Zone_Technical"):
+                if sstype == "SS_Zone_Technical" and not isinstance(elements, list):
+                    continue
+                metadata = _zone_metadata(block, groups)
+                number = get_elem((e for e in elements if isinstance(e, dict)), "SFE_State_ZoneId")
+                metadata["numero_zona"] = int(number) if re.fullmatch(r"[0-9]{1,5}", str(number)) else None
+                status.zone_discovery.append(metadata)
+                if sstype == "SS_Zone_Technical":
+                    continue
                 status.zones.append(ZoneStatus(
                     idsf=block.get("idsf"),
                     name=block.get("name", ""),
