@@ -14,11 +14,12 @@ import logging
 import os
 import random
 import re
+import time
 import socket
 import ssl
 import string
 import struct
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional
@@ -159,63 +160,6 @@ class SystemStatus:
     devices: list = field(default_factory=list)
     lines: list = field(default_factory=list)  # linee di attivazione (By-alarm Plus)
 
-    zone_discovery: list[dict] = field(default_factory=list, repr=False, compare=False)
-
-
-# Temporary discovery comparison. Never retain the original blocks or arbitrary values.
-_CLASS_KEYS = {
-    "type", "subtype", "kind", "category", "class", "icon", "iconid", "symbol",
-    "model", "sensortype", "sensorkind", "sensorclass", "detectortype", "zonetype",
-    "zoneclass", "zonecategory", "zoneicon", "inputtype", "devicetype", "deviceclass",
-    "technology", "functiontype", "sftype", "sfcategory", "contacttype", "pictogram",
-}
-_CLASS_LABELS = {
-    "pir", "infrared", "motion", "movement", "motiondetector", "motionsensor",
-    "contact", "magnetic", "magneticcontact", "door", "window", "opening",
-    "garage", "garagedoor", "perimeter", "volumetric", "dual", "curtain", "generic",
-}
-
-
-def _zone_metadata(block: dict, groups: dict) -> dict:
-    """Compare classification hints within one discovery, including unknown enums."""
-    hints = {}
-    fields = []
-
-    def inspect(key, value):
-        if not isinstance(key, str) or not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]{0,79}", key):
-            return
-        short = re.sub(r"^SFE_(State_|Conf_|Config_)?", "", key).replace("_", "").lower()
-        if short not in _CLASS_KEYS:
-            return
-        if type(value) not in (str, int, bool) or value == "":
-            hints[key] = "unavailable"
-            return
-        label = str(value).lower().replace("_", "").replace("-", "").replace(" ", "")
-        if label in _CLASS_LABELS:
-            hints[key] = label
-        elif re.fullmatch(r"[0-9]{1,3}", str(value)):
-            hints[key] = str(value)
-        else:
-            codes = groups.setdefault(key, {})
-            hints[key] = f"group-{codes.setdefault(value, len(codes) + 1)}"
-
-    block_fields = []
-    for key, value in block.items():
-        if isinstance(key, str) and re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]{0,47}", key):
-            block_fields.append(key)
-        inspect(key, value)
-    for element in block.get("elements", []):
-        if not isinstance(element, dict):
-            continue
-        key = element.get("sfetype")
-        if isinstance(key, str) and re.fullmatch(r"SFE_[A-Za-z0-9_]{1,75}", key):
-            fields.append(key)
-            inspect(key, element.get("value"))
-    return {
-        "sstype": block["sstype"], "block_fields": sorted(block_fields),
-        "fields": sorted(set(fields)), "hints": hints,
-    }
-
 
 def _parse_area_states(raw: str | None) -> list:
     """SFE_State_AreaStatus (By-alarm Plus): elenco come "[Memory]" o "[Burglar,Memory]", senza
@@ -280,6 +224,139 @@ SUBSCRIPTION_FIELDS = {
     "SS_SaiPlant_Keyboard": ("SFE_State_DeviceTamper",),
     "SS_SaiPlant_Expansion": ("SFE_State_DeviceTamper",),
 }
+
+
+# Temporary read-only investigation. No raw messages or installation names.
+_ARMED = "SFE_State_Armed"
+_TIMER = re.compile(r"(?:Exit|Entry|Arming|Insert|Disarm|Delay|Countdown|Remaining|Buzzer|Timeout)", re.I)
+_ENUM = {"True", "False", "On", "Off", "Idle", "Alarm", "Memory", "Armed", "Disarmed",
+         "Dis", "Tot", "ParA", "ParB", "ParC", "ParD", "Active", "Inactive", "Normal",
+         "Open", "Closed", "Enabled", "Disabled", "Arming", "Disarming", "Pending"}
+_PRIVATE = re.compile(r"password|pin|token|secret|code|credential|serial|user|phone|address|keypadcode", re.I)
+
+
+def _small_number(value):
+    return int(value) if type(value) in (str, int) and re.fullmatch(r"[0-9]{1,6}", str(value)) else None
+
+
+def _sample(name, value):
+    if _PRIVATE.search(name) or name.startswith("SFE_Cmd_"):
+        return None
+    if isinstance(value, str) and len(value) <= 4096 and value.startswith(("[", "{")):
+        try:
+            value = json.loads(value)
+        except (ValueError, RecursionError):
+            return "unparsed"
+    if name == "SFE_AvailableInsertMode" and isinstance(value, list):
+        return [{k: v for k, v in mode.items()
+                 if (k == "mode" and isinstance(v, str) and v in _ENUM)
+                 or (k in ("forcedAllowed", "inhibitZonesAllowed", "specialAllowed") and type(v) is bool)
+                 or (isinstance(k, str) and re.fullmatch(r"[a-zA-Z]{1,48}", k)
+                     and _TIMER.search(k) and not _PRIVATE.search(k) and _small_number(v) is not None)}
+                for mode in value[:12] if isinstance(mode, dict)]
+    if name in ("SFE_State_Zones", "SFE_State_ZoneAlarm") and isinstance(value, list):
+        return [_small_number(v) for v in value[:256]]
+    if name == "SFE_State_AreaStatus" and isinstance(value, list):
+        return [v if isinstance(v, str) and v in _ENUM else "other" for v in value[:20]]
+    if name.startswith("SFE_State_") and (type(value) is bool or isinstance(value, str) and value in _ENUM):
+        return value
+    if name == _ARMED and isinstance(value, str) and value.lower() in ("true", "false", "yes", "no"):
+        return value
+    if name in (_ARMED, "SFE_State_ZoneId", "SFE_State_Timed") or _TIMER.search(name):
+        number = _small_number(value)
+        if number is not None:
+            return number
+    return None
+
+
+class DiscoveryTrace:
+    """Bounded history of relevant changes and latest field inventory."""
+
+    def __init__(self):
+        self.start = time.monotonic()
+        self.rows = []
+        self.labels = {}
+        self.history = deque(maxlen=256)
+        self.snapshots = 0
+        self.poll_ms = None
+        self.session = None
+        self.last = {}
+        self.fallback = None
+
+    def record(self, source, label, name, value):
+        key = (source, label, name)
+        if source == "poll" and self.last.get(key) == value:
+            return
+        self.last[key] = value
+        self.history.append({"ms": round((time.monotonic() - self.start) * 1000),
+                             "session": self.session, "source": source, "block": label,
+                             "field": name, "value": value})
+
+    def snapshot(self, blocks, session):
+        if self.session != session:
+            self.last.clear()
+            self.session = session
+            self.fallback = None
+        self.snapshots += 1
+        self.poll_ms = round((time.monotonic() - self.start) * 1000)
+        self.labels = {}
+        self.rows = []
+        counts = Counter()
+        for block in blocks[:512]:
+            kind = block.get("sstype")
+            if not isinstance(kind, str) or not re.fullmatch(r"SS_[A-Za-z0-9_]{1,80}", kind):
+                continue
+            counts[kind] += 1
+            label = f"{kind}#{counts[kind]}"
+            fields = {}
+            values = {}
+            elements = block.get("elements")
+            for item in (elements[:256] if isinstance(elements, list) else []):
+                if not isinstance(item, dict):
+                    continue
+                name = item.get("sfetype")
+                if not isinstance(name, str) or not re.fullmatch(r"SFE_[A-Za-z0-9_]{1,90}", name):
+                    continue
+                raw = item.get("value")
+                fields[name] = type(raw).__name__ if "value" in item else "absent"
+                sample = _sample(name, raw)
+                if sample is not None:
+                    values[name] = sample
+            if kind.startswith("SS_Zone") and type(values.get("SFE_State_ZoneId")) is int:
+                label = f"{kind}:{values['SFE_State_ZoneId']}"
+            if type(block.get("idsf")) is int:
+                self.labels[block["idsf"]] = label
+            keys = sorted(k for k in block if isinstance(k, str) and re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]{0,47}", k))
+            self.rows.append({"block": label, "keys": keys, "fields": fields, "values": values})
+            for name, value in values.items():
+                if name == _ARMED or _TIMER.search(name) or name == "SFE_State_AreaStatus":
+                    self.record("poll", label, name, value)
+
+    def push(self, message, targets, session):
+        args = message.get("args")
+        if session != self.session or not isinstance(args, list):
+            return
+        for item in args:
+            if not isinstance(item, dict) or type(item.get("idsf")) is not int:
+                continue
+            key = item["idsf"]
+            if key not in self.labels or not isinstance(item.get("elements"), list):
+                continue
+            for element in item["elements"]:
+                if not isinstance(element, dict):
+                    continue
+                name = element.get("sfetype")
+                if name not in targets.get(key, ()):
+                    continue
+                value = _sample(name, element.get("value"))
+                if value is not None:
+                    self.record("push", self.labels[key], name, value)
+
+    def report(self):
+        return {"session": self.session, "snapshots": self.snapshots,
+                "elapsed_ms": round((time.monotonic() - self.start) * 1000),
+                "armed_registration_rejected": self.fallback,
+                "poll_ms": self.poll_ms, "latest_poll": self.rows, "timeline": list(self.history)}
 
 
 class _FrameError(ByAlarmConnectionError):
@@ -347,6 +424,7 @@ class ByAlarmClient:
         self.matched_responses = 0
         self.ws_counts: Counter[str] = Counter()
         # Only runtime clients opt in. Validation and reauthentication never subscribe.
+        self.trace = DiscoveryTrace()
         self.push_enabled = push_enabled
         self.subscription_status = "waiting" if push_enabled else "disabled"
         self.subscription_session: int | None = None
@@ -752,6 +830,8 @@ class ByAlarmClient:
         )
         check_session()
         status = self._parse_sai_discovery(resp["result"])
+        if status.saig2:
+            self.trace.snapshot(resp["result"], self.ws_sessions)
         if not status.saig2 and self.subscription_status == "waiting":
             self.subscription_status = "unsupported"
         if status.saig2 and self.subscription_status == "waiting":
@@ -777,7 +857,17 @@ class ByAlarmClient:
         if not self.subscription_targets:
             self.subscription_status = "no_targets"
             return
+        normal = self.subscription_targets
+        armed = {b["idsf"] for b in blocks if b.get("sstype") == "SS_Zone"
+                 and type(b.get("idsf")) is int and any(e.get("sfetype") == _ARMED for e in b.get("elements", []))}
+        if armed.intersection(normal):
+            self.subscription_targets = {k: v + [_ARMED] if k in armed else v for k, v in normal.items()}
         await self._register_targets()
+        if self.subscription_targets != normal and self.subscription_status == "rejected" and self.connected:
+            self.trace.fallback = {"error": self.subscription_error}
+            self.subscription_error = None
+            self.subscription_targets = normal
+            await self._register_targets()
         if self.subscription_status == "rejected" and self.connected and baseline and baseline != self.subscription_targets:
             self.subscription_fallback = True
             self.extended_error = self.subscription_error
@@ -862,7 +952,6 @@ class ByAlarmClient:
             device_tamper_alarm=False, device_tamper_alarm_memory=False,
         )
 
-        groups = {}
         for block in blocks:
             sstype = block.get("sstype")
             elements = block.get("elements", [])
@@ -941,15 +1030,7 @@ class ByAlarmClient:
                     area_states=area_states,
                 ))
 
-            elif sstype in ("SS_Zone", "SS_Zone_Technical"):
-                if sstype == "SS_Zone_Technical" and not isinstance(elements, list):
-                    continue
-                metadata = _zone_metadata(block, groups)
-                number = get_elem((e for e in elements if isinstance(e, dict)), "SFE_State_ZoneId")
-                metadata["numero_zona"] = int(number) if re.fullmatch(r"[0-9]{1,5}", str(number)) else None
-                status.zone_discovery.append(metadata)
-                if sstype == "SS_Zone_Technical":
-                    continue
+            elif sstype == "SS_Zone":
                 status.zones.append(ZoneStatus(
                     idsf=block.get("idsf"),
                     name=block.get("name", ""),
@@ -992,4 +1073,7 @@ class ByAlarmClient:
         """By-alarm Plus: inserisce ("Tot", "ParA".."ParD") o disinserisce ("Dis") un'area."""
         value = json.dumps({"mode": mode, "special": special, "forced": False, "inhibitZones": False},
                            separators=(",", ":"))
+        label = self.trace.labels.get(area_idsf)
+        if label and mode in ("Tot", "ParA", "ParB", "ParC", "ParD", "Dis"):
+            self.trace.record("command", label, "requested_mode", mode)
         await self._do_area_action(area_idsf, SAIG2_INSERT_COMMAND, value)

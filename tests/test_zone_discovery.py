@@ -1,45 +1,61 @@
-"""Temporary tests for the SAIG2 zone discovery comparison."""
+"""Offline investigation of SAIG2 discovery, timing and optional Armed notifications."""
 import json
 from types import SimpleNamespace
 import unittest
+from unittest.mock import AsyncMock, patch
 
-from test_panels import _load, const, status, zone
+from test_panels import _load, api, const, zone
+from test_subscription import AREA, OK, make_client, notification
 
 diagnostics = _load("diagnostics")
+ZONE = zone(20, 7, "private-room")
+ZONE["elements"].append({"sfetype": "SFE_State_Armed", "value": "False"})
 
 
-class ZoneDiscoveryTests(unittest.IsolatedAsyncioTestCase):
-    async def export(self, data):
-        observer = SimpleNamespace(report=lambda: {"connected": True})
-        co = SimpleNamespace(data=data, ws_observer=observer)
+class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def poll(self, client, *replies):
+        client._send_and_wait = AsyncMock(side_effect=[{}, {}, {"result": [AREA, ZONE]}, *replies])
+        with patch.object(api.asyncio, "sleep", new_callable=AsyncMock):
+            return await client.async_get_status()
+
+    async def test_export_and_timeline(self):
+        client = make_client()
+        status = await self.poll(client, OK)
+        self.assertIn(api._ARMED, client.subscription_targets[20])
+        msg = notification()
+        msg["args"][0]["elements"] = [{"sfetype": api._ARMED, "value": True}]
+        client.trace.push(msg, client.subscription_targets, 1)
+        client.trace.push(msg, client.subscription_targets, 2)
+        co = SimpleNamespace(client=client, data=status, ws_observer=SimpleNamespace(report=lambda: {}))
         hass = SimpleNamespace(data={const.DOMAIN: {"entry": co}})
-        return await diagnostics.async_get_config_entry_diagnostics(hass, SimpleNamespace(entry_id="entry"))
+        report = await diagnostics.async_get_config_entry_diagnostics(hass, SimpleNamespace(entry_id="entry"))
+        trace = report["sai_discovery"]
+        self.assertEqual(trace["latest_poll"][1]["block"], "SS_Zone:7")
+        self.assertEqual(trace["latest_poll"][1]["values"][api._ARMED], "False")
+        self.assertEqual([e["source"] for e in trace["timeline"] if e["field"] == api._ARMED], ["poll", "push"])
+        self.assertNotIn("private-", json.dumps(report))
 
-    async def test_classification_hints_and_redaction(self):
-        blocks = [{"sstype": "SS_SaiPlant_All_Saig2"}]
-        for number, kind in enumerate(("private-a", "private-b", "private-a"), 1):
-            item = zone(123456, number, "private-room", opened=True)
-            item.update(icon=kind, token="private-token", sensorType="PIR")
-            item["elements"].extend([
-                {"sfetype": "SFE_State_ZoneType", "value": "12"},
-                {"sfetype": "SFE_State_Unexpected", "value": "private-value"},
-            ])
-            blocks.append(item)
-        report = await self.export(status(blocks))
-        rows = report["zone_discovery"]
-        self.assertEqual([r["numero_zona"] for r in rows], [1, 2, 3])
-        self.assertEqual([r["hints"]["icon"] for r in rows], ["group-1", "group-2", "group-1"])
-        self.assertEqual(rows[0]["hints"]["sensorType"], "pir")
-        self.assertEqual(rows[0]["hints"]["SFE_State_ZoneType"], "12")
-        self.assertIn("SFE_State_Unexpected", rows[0]["fields"])
-        for secret in ("private-", "123456", "True"):
-            self.assertNotIn(secret, json.dumps(rows))
+    async def test_rejection_restores_normal_subscription(self):
+        client = make_client()
+        await self.poll(client, api.ByAlarmError(2, "register"), OK)
+        self.assertEqual(client.subscription_status, "accepted")
+        self.assertNotIn(api._ARMED, client.subscription_targets[20])
+        self.assertIn("SFE_State_AlarmInfo", client.subscription_targets[20])
+        self.assertEqual(client.trace.fallback, {"error": 2})
 
-    async def test_technical_zone_is_diagnostic_only(self):
-        data = status([{"sstype": "SS_SaiPlant_All_Saig2"},
-                       {"sstype": "SS_Zone_Technical", "elements": [None], "icon": {}}])
-        self.assertEqual(data.zones, [])
-        self.assertIsNone((await self.export(data))["zone_discovery"][0]["numero_zona"])
+    async def test_poll_only_and_bound(self):
+        client = make_client(False)
+        await self.poll(client)
+        self.assertEqual(client._send_and_wait.await_count, 3)
+        for i in range(300):
+            client.trace.record("push", "zone", api._ARMED, bool(i % 2))
+        self.assertEqual(len(client.trace.report()["timeline"]), 256)
 
-    async def test_legacy_unchanged(self):
-        self.assertEqual(await self.export(status([])), {"websocket": {"connected": True}})
+    def test_numeric_timer_and_filter(self):
+        self.assertEqual(api._sample("SFE_State_ExitTime", "30"), 30)
+        self.assertIsNone(api._sample("SFE_State_EntryCode", "1234"))
+        self.assertIsNone(api._sample("SFE_State_ExitTime", "private-value"))
+        self.assertIsNone(api._sample("SFE_Cmd_Insert", "1234"))
+        self.assertEqual(api._sample("SFE_AvailableInsertMode",
+                         '[{"mode":"ParA","exitDelay":30,"name":"private-room"}]'),
+                         [{"mode": "ParA", "exitDelay": 30}])

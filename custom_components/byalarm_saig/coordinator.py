@@ -114,6 +114,7 @@ class ByAlarmCoordinator(DataUpdateCoordinator[SystemStatus]):
                 or not client.is_subscription_change(message)):
             return
         counts = self.ws_observer.live_counts
+        client.trace.push(message, client.subscription_targets, client.ws_sessions)
         changes = parse_changes(message, client.subscription_targets)
         if not changes:
             counts["ignored"] += 1
