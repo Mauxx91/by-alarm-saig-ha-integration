@@ -13,6 +13,48 @@ ZONE["elements"].append({"sfetype": "SFE_State_Armed", "value": "False"})
 
 
 class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
+    def test_exit_push_duration_survives_motion_and_duplicates(self):
+        trace = api.DiscoveryTrace()
+        trace.snapshot([AREA], 1)
+        trace.start = 100
+        label = "SS_Area_Saig2#1"
+        with patch.object(api.time, "monotonic", side_effect=[101, 102, 110, 131]):
+            trace.record("push", label, api._EXIT, "True")
+            trace.record("push", label, api._EXIT, True)
+            trace.record("poll", label, api._EXIT, "False")
+            trace.record("push", label, api._EXIT, False)
+        for i in range(300):
+            trace.record("push", "zone", "SFE_State_Opened", bool(i % 2))
+        report = trace.report()
+        self.assertEqual(report["exit_buzzer_intervals"][0]["observed_ms"], 30000)
+        self.assertEqual(report["arming_timeline"][-1]["field"], api._EXIT)
+
+    def test_no_interval_across_sessions(self):
+        trace = api.DiscoveryTrace()
+        trace.snapshot([AREA], 1)
+        trace.record("push", "area", api._EXIT, True)
+        trace.snapshot([AREA], 2)
+        trace.record("push", "area", api._EXIT, False)
+        self.assertFalse(trace.report()["exit_buzzer_intervals"])
+
+    def test_battery_and_nested_timer(self):
+        for token in ("95%", "12.5 V", "Low", "3"):
+            self.assertEqual(api._sample(api._BATTERY, token), token)
+        self.assertEqual(api._sample(api._BATTERY, "private-value"), "unrecognized")
+        self.assertEqual(api._sample(api._EXIT, '{"remainingSeconds":29,"token":"private"}'),
+                         {"remainingSeconds": 29})
+
+    def test_extra_area_timer_is_diagnostic_only(self):
+        trace = api.DiscoveryTrace()
+        trace.snapshot([AREA], 1)
+        msg = {"args": [{"idsf": 10, "elements": [
+            {"sfetype": "SFE_State_ExitCountdown", "value": "28"},
+            {"sfetype": "SFE_State_EntryCode", "value": "1234"},
+        ]}]}
+        trace.push(msg, {10: ["SFE_State_Insert"]}, 1)
+        self.assertEqual(trace.report()["arming_timeline"][-1]["value"], 28)
+        self.assertNotIn("EntryCode", json.dumps(trace.report()))
+
     async def poll(self, client, *replies):
         client._send_and_wait = AsyncMock(side_effect=[{}, {}, {"result": [AREA, ZONE]}, *replies])
         with patch.object(api.asyncio, "sleep", new_callable=AsyncMock):

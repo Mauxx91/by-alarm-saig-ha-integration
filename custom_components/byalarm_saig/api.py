@@ -228,6 +228,12 @@ SUBSCRIPTION_FIELDS = {
 
 # Temporary read-only investigation. No raw messages or installation names.
 _ARMED = "SFE_State_Armed"
+_BATTERY = "SFE_State_DeviceBatteryLevel"
+_EXIT = "SFE_State_ExitTimeBuzzer"
+_TIME_KEY = re.compile(
+    r"(?:exit|entry|arming|insert|disarm|delay|countdown|remaining|buzzer|timeout|time|duration|seconds|secs|ms|left|in|_)+",
+    re.I,
+)
 _TIMER = re.compile(r"(?:Exit|Entry|Arming|Insert|Disarm|Delay|Countdown|Remaining|Buzzer|Timeout)", re.I)
 _ENUM = {"True", "False", "On", "Off", "Idle", "Alarm", "Memory", "Armed", "Disarmed",
          "Dis", "Tot", "ParA", "ParB", "ParC", "ParD", "Active", "Inactive", "Normal",
@@ -239,9 +245,27 @@ def _small_number(value):
     return int(value) if type(value) in (str, int) and re.fullmatch(r"[0-9]{1,6}", str(value)) else None
 
 
+def _timing_values(value):
+    """Keep only numeric time properties, without guessing their units."""
+    if not isinstance(value, dict):
+        return {}
+    return {k: _small_number(v) for k, v in value.items()
+            if isinstance(k, str) and len(k) <= 48 and _TIME_KEY.fullmatch(k)
+            and _small_number(v) is not None}
+
+
 def _sample(name, value):
     if _PRIVATE.search(name) or name.startswith("SFE_Cmd_"):
         return None
+    if name == _BATTERY:
+        if type(value) in (str, int, float):
+            token = str(value).strip()
+            if re.fullmatch(r"[0-9]{1,3}(?:[.,][0-9]{1,2})?\s*(?:%|V)?", token):
+                return token
+            if token.lower() in ("ok", "low", "normal", "high", "medium", "full", "empty",
+                                 "charging", "discharging", "unknown", "idle", "alarm", "true", "false"):
+                return token
+        return "unrecognized" if value is not None else "missing"
     if isinstance(value, str) and len(value) <= 4096 and value.startswith(("[", "{")):
         try:
             value = json.loads(value)
@@ -254,10 +278,13 @@ def _sample(name, value):
                  or (isinstance(k, str) and re.fullmatch(r"[a-zA-Z]{1,48}", k)
                      and _TIMER.search(k) and not _PRIVATE.search(k) and _small_number(v) is not None)}
                 for mode in value[:12] if isinstance(mode, dict)]
+    if name.startswith("SFE_State_") and isinstance(value, dict):
+        return _timing_values(value) or None
     if name in ("SFE_State_Zones", "SFE_State_ZoneAlarm") and isinstance(value, list):
         return [_small_number(v) for v in value[:256]]
     if name == "SFE_State_AreaStatus" and isinstance(value, list):
-        return [v if isinstance(v, str) and v in _ENUM else "other" for v in value[:20]]
+        return [v if isinstance(v, str) and v in _ENUM else _timing_values(v) or "other"
+                for v in value[:20]]
     if name.startswith("SFE_State_") and (type(value) is bool or isinstance(value, str) and value in _ENUM):
         return value
     if name == _ARMED and isinstance(value, str) and value.lower() in ("true", "false", "yes", "no"):
@@ -277,6 +304,9 @@ class DiscoveryTrace:
         self.rows = []
         self.labels = {}
         self.history = deque(maxlen=256)
+        self.arming = deque(maxlen=512)
+        self.exit_starts = {}
+        self.exit_intervals = deque(maxlen=16)
         self.snapshots = 0
         self.poll_ms = None
         self.session = None
@@ -288,13 +318,26 @@ class DiscoveryTrace:
         if source == "poll" and self.last.get(key) == value:
             return
         self.last[key] = value
-        self.history.append({"ms": round((time.monotonic() - self.start) * 1000),
-                             "session": self.session, "source": source, "block": label,
-                             "field": name, "value": value})
+        ms = round((time.monotonic() - self.start) * 1000)
+        event = {"ms": ms, "session": self.session, "source": source, "block": label,
+                 "field": name, "value": value}
+        self.history.append(event)
+        if name in (_ARMED, "SFE_State_Excluded") or label.startswith("SS_Area"):
+            self.arming.append(event)
+        # A poll may land midway through the exit interval. Only pair push edges.
+        if source == "push" and name == _EXIT:
+            if value is True or value == "True":
+                self.exit_starts.setdefault(label, ms)
+            elif value is False or value == "False":
+                start = self.exit_starts.pop(label, None)
+                if start is not None:
+                    self.exit_intervals.append({"session": self.session, "block": label,
+                                                "start_ms": start, "end_ms": ms, "observed_ms": ms - start})
 
     def snapshot(self, blocks, session):
         if self.session != session:
             self.last.clear()
+            self.exit_starts.clear()
             self.session = session
             self.fallback = None
         self.snapshots += 1
@@ -322,6 +365,11 @@ class DiscoveryTrace:
                 sample = _sample(name, raw)
                 if sample is not None:
                     values[name] = sample
+                if kind == "SS_Area_Saig2":
+                    for prop, number in _timing_values(item).items():
+                        values[f"{name}.{prop}"] = number
+            if kind == "SS_Area_Saig2":
+                values.update(_timing_values(block))
             if kind.startswith("SS_Zone") and type(values.get("SFE_State_ZoneId")) is int:
                 label = f"{kind}:{values['SFE_State_ZoneId']}"
             if type(block.get("idsf")) is int:
@@ -329,7 +377,7 @@ class DiscoveryTrace:
             keys = sorted(k for k in block if isinstance(k, str) and re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]{0,47}", k))
             self.rows.append({"block": label, "keys": keys, "fields": fields, "values": values})
             for name, value in values.items():
-                if name == _ARMED or _TIMER.search(name) or name == "SFE_State_AreaStatus":
+                if name in (_ARMED, _BATTERY) or _TIMER.search(name) or kind == "SS_Area_Saig2":
                     self.record("poll", label, name, value)
 
     def push(self, message, targets, session):
@@ -346,16 +394,24 @@ class DiscoveryTrace:
                 if not isinstance(element, dict):
                     continue
                 name = element.get("sfetype")
-                if name not in targets.get(key, ()):
+                area = self.labels[key].startswith("SS_Area_Saig2#")
+                if not isinstance(name, str) or not re.fullmatch(r"SFE_State_[A-Za-z0-9_]{1,75}", name):
+                    continue
+                if name not in targets.get(key, ()) and not (area and _TIMER.search(name)):
                     continue
                 value = _sample(name, element.get("value"))
                 if value is not None:
                     self.record("push", self.labels[key], name, value)
+                if area:
+                    for prop, number in _timing_values(element).items():
+                        self.record("push", self.labels[key], f"{name}.{prop}", number)
 
     def report(self):
         return {"session": self.session, "snapshots": self.snapshots,
                 "elapsed_ms": round((time.monotonic() - self.start) * 1000),
                 "armed_registration_rejected": self.fallback,
+                "arming_timeline": list(self.arming),
+                "exit_buzzer_intervals": list(self.exit_intervals),
                 "poll_ms": self.poll_ms, "latest_poll": self.rows, "timeline": list(self.history)}
 
 
